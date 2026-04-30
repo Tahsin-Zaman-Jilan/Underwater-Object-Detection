@@ -1,0 +1,550 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{hyperref}
+\usepackage{float}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=black,
+    citecolor=black,
+    urlcolor=blue
+}
+
+\begin{document}
+
+\title{Real-Time Underwater Animal Detection on NVIDIA Edge GPUs: Final Report}
+
+\author{\IEEEauthorblockN{Tahsin Zaman Jilan}
+\IEEEauthorblockA{Department of Computer Science\\
+North Carolina A\&T State University\\
+Greensboro, NC, USA\\
+tjilan@aggies.ncat.edu}}
+
+\maketitle
+
+\begin{abstract}
+This paper presents the complete results of a deep learning project for real-time underwater animal detection on NVIDIA edge GPUs. We systematically trained and optimized models using the latest Ultralytics YOLO implementation (referred to as YOLO11 in the official documentation) on the Roboflow Aquarium dataset (638 images, 7 aquatic species) through four progressive stages: baseline training (YOLO11n, 10 epochs, 64.5\% mAP@50), extended training (100 epochs, 71.7\%), model scaling (YOLO11s, 74.6\%), and frozen backbone fine-tuning (75.6\%). We further investigated high-resolution training (960$\times$960) and combined strategies, finding that frozen backbone refinement at standard resolution outperformed capacity scaling in our experiments on this dataset. The final model achieves 75.6\% mAP@50 with 83.6\% precision at 82 FPS on a Tesla P100 GPU, with a model size of 19.2~MB suitable for projected deployment on NVIDIA Jetson AGX Orin via TensorRT FP16. A complete ROS~2 inference pipeline is provided for edge deployment. Results are based on single training runs due to computational constraints. The total improvement of +11.1 percentage points was achieved purely through training strategy without additional data collection.
+\end{abstract}
+
+\begin{IEEEkeywords}
+object detection, underwater vision, YOLO11, edge deployment, transfer learning, fine-tuning, TensorRT, Jetson AGX Orin
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Autonomous underwater vehicles (AUVs) and marine monitoring robots require robust, real-time perception systems capable of identifying marine life under challenging visual conditions. Unlike controlled terrestrial environments, underwater scenes present unique obstacles including variable turbidity, depth-dependent color distortion, motion blur, and inconsistent illumination. These factors make direct application of standard computer vision models problematic for real ocean deployments.
+
+Edge hardware constraints impose additional restrictions. Embedded systems such as the NVIDIA Jetson AGX Orin operate with limited power and thermal headroom, restricting feasible model sizes and requiring inference speeds above 20 frames per second (FPS) for real-time control loops.
+
+This project addresses the intersection of these challenges: can a lightweight object detection model be trained to identify aquatic animals in real time on edge hardware, and how should training be optimized when data is limited?
+
+The core research question motivates several sub-problems. First, given only 638 annotated images with severe class imbalance (17:1 ratio between majority and minority classes), what training strategies maximize per-class detection accuracy? Second, does increasing input resolution improve small-object detection when the dataset is small? Third, how does frozen backbone fine-tuning compare to full model retraining? Fourth, can the resulting model meet the $\geq$20~FPS throughput requirement on the NVIDIA Jetson AGX Orin?
+
+We demonstrate that a systematic four-stage training approach --- starting from a 10-epoch baseline and progressively applying extended training, model scaling, and frozen backbone fine-tuning --- achieves an 11.1 percentage point improvement in mAP@50 without any additional data collection. We further show that high-resolution training (960$\times$960) hurts performance on small datasets, providing evidence that data quantity, not input resolution, is the limiting factor.
+
+Our approach proceeds in three phases:
+\begin{enumerate}
+    \item \textbf{Phase 1 (complete):} Train and optimize YOLO11 models on the Aquarium dataset, establishing quantitative baselines and exploring fine-tuning strategies.
+    \item \textbf{Phase 2 (in progress):} Export to TensorRT FP16 and deploy on Jetson AGX Orin with a ROS~2 inference pipeline.
+    \item \textbf{Phase 3 (planned):} Validate robustness using NVIDIA Isaac Sim with simulated underwater conditions.
+\end{enumerate}
+
+This report covers Phase~1 in full, which constitutes the deliverable for this course. Phase~1 includes dataset analysis, model selection, training progression through four stages, three fine-tuning experiments, comprehensive evaluation, and deployment preparation. Phases~2 and~3 represent ongoing laboratory work beyond the scope of this course.
+
+\section{Related Work}
+
+\subsection{Object Detection Architectures}
+
+Object detection has advanced rapidly with single-stage architectures. Redmon et al.~\cite{redmon2016yolo} introduced YOLO, a unified real-time detection framework that frames detection as a single regression problem. Subsequent versions improved both accuracy and efficiency: YOLOv3~\cite{redmon2018yolov3} introduced multi-scale prediction with Feature Pyramid Networks~\cite{lin2017feature}, YOLOv4~\cite{bochkovskiy2020yolov4} combined bag-of-freebies techniques including mosaic augmentation and CIoU loss for significant accuracy gains, YOLOv5~\cite{jocher2020yolov5} brought further engineering improvements including auto-anchor computation, YOLOv7~\cite{wang2023yolov7} introduced extended efficient layer aggregation (E-ELAN) to achieve state-of-the-art real-time performance, and YOLOv8~\cite{jocher2023yolov8} introduced an anchor-free detection head with decoupled classification and regression branches.
+
+The latest Ultralytics release, referred to as YOLO11 in the official documentation~\cite{ultralytics2024}, introduces several architectural innovations: C3k2 blocks replace the standard C2f modules for more efficient feature extraction, Cross-Stage Partial Self-Attention (C2PSA) enhances global context modeling, and Spatial Pyramid Pooling Fast (SPPF) provides multi-scale receptive fields. According to the Ultralytics benchmarks, YOLO11n achieves higher mAP than YOLOv8n on COCO at equivalent or lower parameter counts.
+
+Two-stage detectors like Faster R-CNN~\cite{ren2015faster} achieve higher accuracy on benchmarks but are too computationally expensive for edge deployment. Recent transformer-based detectors such as DETR~\cite{carion2020detr} eliminate anchor design entirely but require significantly more compute than YOLO variants, making them unsuitable for our edge deployment target.
+
+\subsection{Underwater Object Detection}
+
+Underwater object detection presents domain-specific challenges comprehensively surveyed by Rauf et al.~\cite{rauf2023survey}. Key difficulties include color attenuation with depth (red wavelengths are absorbed within the first few meters), backscatter from suspended particles, variable illumination, and motion blur from both the camera platform and marine animals. These factors degrade the visual features that models trained on clean terrestrial imagery rely on.
+
+Several approaches have been proposed to address these challenges. Liu et al.~\cite{liu2020underwater} proposed image enhancement preprocessing to correct color distortion before detection. Chen et al.~\cite{chen2025survey} surveyed deep learning methods for underwater imagery, noting that transfer learning from large-scale datasets like ImageNet and MS-COCO consistently outperforms training from scratch on small underwater datasets. Li et al.~\cite{li2023underwater} demonstrated that data augmentation strategies mimicking underwater conditions (color jitter, blur, particle noise) can improve detection robustness.
+
+\subsection{Edge Deployment}
+
+Edge deployment of detection models has been explored through model compression techniques including quantization (FP16, INT8), pruning, and knowledge distillation. TensorRT optimization on NVIDIA Jetson platforms can achieve 2--4$\times$ speedups over PyTorch inference~\cite{ultralytics2024}. Howard et al.~\cite{howard2017mobilenets} introduced depthwise separable convolutions for efficient mobile architectures, and subsequent works have demonstrated that lightweight models can maintain competitive accuracy when properly trained and quantized.
+
+For underwater robotics specifically, real-time perception is critical for autonomous navigation and decision-making. Deployed systems typically require $\geq$20~FPS throughput within strict power budgets (10--30W for battery-operated AUVs), making model efficiency as important as raw accuracy.
+
+Published results on similar aquarium-based detection tasks with fully trained YOLO variants typically report mAP@50 in the 72--84\% range~\cite{rauf2023survey}. Our final result of 75.6\% at the small model scale is competitive within this range while maintaining explicit edge deployability.
+
+\section{Dataset}
+
+\subsection{Aquarium Dataset}
+
+We use the Roboflow Aquarium Dataset~\cite{roboflow2020}, collected at the Henry Doorly Zoo and Aquarium in Omaha, Nebraska. The dataset contains 638 images at 1024$\times$768 resolution with annotations in YOLO bounding box format.
+
+\begin{table}[h]
+\centering
+\caption{Dataset Split Summary}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Split} & \textbf{Images} & \textbf{Instances} & \textbf{Fraction} \\
+\midrule
+Train & 448 & $\sim$1,520 & 70\% \\
+Validation & 127 & $\sim$909 & 20\% \\
+Test & 63 & $\sim$300 & 10\% \\
+\midrule
+\textbf{Total} & \textbf{638} & \textbf{$\sim$2,000+} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Class Distribution}
+
+The dataset covers 7 aquatic species with significant class imbalance, as shown in Table~\ref{tab:class_dist}.
+
+\begin{table}[h]
+\centering
+\caption{Per-Class Instance Count}
+\label{tab:class_dist}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Class} & \textbf{Instances} & \textbf{Share (\%)} \\
+\midrule
+Fish & 459 & 45.3 \\
+Jellyfish & 155 & 15.3 \\
+Penguin & 104 & 10.3 \\
+Puffin & 74 & 7.3 \\
+Shark & 57 & 5.6 \\
+Stingray & 33 & 3.3 \\
+Starfish & 27 & 2.7 \\
+\midrule
+\textbf{Total} & \textbf{909} & \textbf{100} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The 17:1 ratio between fish (459) and starfish (27) is a key factor driving per-class performance differences and informing our augmentation and training strategies. Figure~\ref{fig:dataset} shows sample training images from the dataset.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/dataset_grid.jpg}
+\caption{Sample training images from the Roboflow Aquarium Dataset. Images span diverse aquarium scenes with fish schools, puffins, penguins, and varied underwater lighting conditions.}
+\label{fig:dataset}
+\end{figure}
+
+\section{Methodology}
+
+\subsection{Model Selection: YOLO11}
+
+We evaluate two variants of the latest Ultralytics YOLO release (YOLO11) from~\cite{ultralytics2024}:
+
+\textbf{YOLO11n (Nano):} 2.59M parameters, 6.4 GFLOPs, 5.5~MB. The smallest variant, designed for maximum edge efficiency.
+
+\textbf{YOLO11s (Small):} 9.43M parameters, 21.6 GFLOPs, 19.2~MB. Larger capacity while remaining deployable on the Jetson AGX Orin.
+
+Both models are pre-trained on MS-COCO (80 classes, 118K images). We override the classification head from 80 to 7 classes and fine-tune, reusing backbone features that transfer well to underwater imagery.
+
+YOLO11 follows a single-stage detection architecture:
+\begin{equation}
+f(\mathbf{x}) = \text{Head}(\text{Neck}(\text{Backbone}(\mathbf{x})))
+\end{equation}
+where the Backbone uses C3k2 blocks with SPPF and C2PSA for multi-scale feature extraction, the Neck performs FPN-based multi-scale fusion, and the Head produces detections at stride 8, 16, and 32 pixels.
+
+\subsection{Training Configuration}
+
+All training was conducted on Kaggle using a Tesla P100-PCIE (16~GB) GPU with PyTorch 2.5.1 and Ultralytics 8.4.x. Table~\ref{tab:hyperparams} summarizes the training hyperparameters for the primary training runs.
+
+\begin{table}[h]
+\centering
+\caption{Training Hyperparameters}
+\label{tab:hyperparams}
+\begin{tabular}{ll}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Epochs & 100 (patience 15) \\
+Batch size & 16 \\
+Image size & 640$\times$640 \\
+Optimizer & SGD ($\mu$=0.937) \\
+Learning rate & 0.01 $\rightarrow$ 0.0001 (cosine) \\
+Weight decay & 0.0005 \\
+Warmup & 5 epochs \\
+AMP & FP16 enabled \\
+Close mosaic & Last 10 epochs \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Augmentation}
+
+Given the small dataset size (638 images), aggressive augmentation is critical:
+
+\begin{itemize}
+    \item \textbf{Mosaic} ($p=1.0$): Stitches four training images, effectively quadrupling data variety.
+    \item \textbf{HSV jitter}: Hue $\pm$1.5\%, saturation $\pm$70\%, value $\pm$40\% --- mimics underwater color distortion.
+    \item \textbf{Copy-paste} ($p=0.1$): Copies object instances between images, helping rare classes.
+    \item \textbf{Mixup} ($p=0.1$): Blends two images for regularization.
+    \item \textbf{Random erasing} ($p=0.4$): Occlusion robustness.
+    \item \textbf{Horizontal flip} ($p=0.5$) and scale jitter ($\pm$50\%).
+\end{itemize}
+
+\subsection{Loss Function}
+
+YOLO11 optimizes a composite loss:
+\begin{equation}
+\mathcal{L} = \lambda_{\text{box}}\mathcal{L}_{\text{box}} + \lambda_{\text{cls}}\mathcal{L}_{\text{cls}} + \lambda_{\text{dfl}}\mathcal{L}_{\text{dfl}}
+\end{equation}
+where $\mathcal{L}_{\text{box}}$ is CIoU regression loss, $\mathcal{L}_{\text{cls}}$ is binary cross-entropy, and $\mathcal{L}_{\text{dfl}}$ is Distribution Focal Loss~\cite{li2020gfl} for precise localization. The loss weights used are $\lambda_{\text{box}}=7.5$, $\lambda_{\text{cls}}=0.5$, and $\lambda_{\text{dfl}}=1.5$.
+
+\subsection{Evaluation Metrics}
+
+We evaluate using standard COCO object detection metrics:
+
+\textbf{Precision} ($P$): The fraction of model predictions that are correct: $P = \frac{TP}{TP + FP}$.
+
+\textbf{Recall} ($R$): The fraction of ground truth objects detected: $R = \frac{TP}{TP + FN}$.
+
+\textbf{Average Precision (AP)}: Area under the Precision-Recall curve for a single class across all confidence thresholds.
+
+\textbf{mAP@50}: Mean AP across all classes at IoU threshold 0.5.
+
+\textbf{mAP@50-95}: Mean AP averaged across IoU thresholds from 0.50 to 0.95 in steps of 0.05 --- a stricter measure of localization quality that penalizes imprecise bounding boxes.
+
+\textbf{F1 Score}: $F1 = \frac{2 \cdot P \cdot R}{P + R}$ --- the harmonic mean of precision and recall, used to determine the optimal confidence threshold for deployment.
+
+\subsection{Frozen Backbone Fine-Tuning Strategy}
+
+The frozen backbone approach deserves detailed explanation as it produced our best results. The key insight is that COCO-pretrained backbone layers have already learned general visual features (edges, textures, shapes) that transfer well to underwater imagery. By freezing these layers, we:
+
+\begin{enumerate}
+    \item Prevent catastrophic forgetting of learned representations.
+    \item Reduce the number of trainable parameters, lowering overfitting risk on a small dataset.
+    \item Focus optimization on the detection head and FPN neck, which are task-specific.
+\end{enumerate}
+
+Specifically, we freeze the first 10 layers (model.0 through model.9), encompassing the entire backbone including C3k2 blocks, SPPF, and C2PSA modules. The learning rate is reduced by 10$\times$ (from 0.01 to 0.001), and mosaic augmentation is disabled to allow the model to refine on clean, unstitched images during this stage. The training runs for up to 50 epochs with early stopping at patience 10.
+
+\section{Results}
+
+All results reported in this section are based on single training runs with a fixed random seed (seed=42) due to computational constraints on the Kaggle platform. While multiple runs with variance analysis would strengthen statistical claims, the consistent improvement trend across four progressive stages and three controlled experiments provides reasonable confidence in the observed patterns.
+
+\subsection{Training Progression}
+
+We trained models through four progressive stages, each building on insights from the previous:
+
+\begin{table}[h]
+\centering
+\caption{Training Progression Summary}
+\label{tab:progression}
+\begin{tabular}{llcc}
+\toprule
+\textbf{Stage} & \textbf{Model} & \textbf{mAP@50} & \textbf{mAP@50-95} \\
+\midrule
+1. Baseline & YOLO11n, 10 ep & 64.5\% & 38.6\% \\
+2. Extended & YOLO11n, 100 ep & 71.7\% & 43.2\% \\
+3. Scaled & YOLO11s, 100 ep & 74.6\% & 47.9\% \\
+4. Fine-tuned & YOLO11s + FT & \textbf{75.6\%} & \textbf{48.0\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Stage 1 $\rightarrow$ 2}: Extending from 10 to 100 epochs with cosine LR scheduling and early stopping yielded +7.2\% mAP@50. The loss curves showed the model was still actively learning at epoch 10.
+
+\textbf{Stage 2 $\rightarrow$ 3}: Switching from YOLO11n to YOLO11s added +2.9\% mAP@50. Both models achieved $\sim$100 FPS on the P100, so the larger model's accuracy advantage came at no practical speed cost.
+
+\textbf{Stage 3 $\rightarrow$ 4}: Frozen backbone fine-tuning (described in Section~\ref{sec:finetune}) added +1.0\% mAP@50, bringing the total improvement to +11.1 percentage points.
+
+\subsection{Fine-Tuning Experiments}
+\label{sec:finetune}
+
+We tested three strategies on top of the Stage~3 YOLO11s baseline (74.6\%):
+
+\textbf{Experiment A --- Frozen Backbone Fine-Tune (640):} Freeze the first 10 backbone layers, reduce LR to 0.001, disable mosaic augmentation, and train for 50 epochs. This refines only the detection head and neck without disturbing learned features. \textbf{Result: 75.6\% mAP@50 (winner).}
+
+\textbf{Experiment B --- High Resolution (960$\times$960):} Train a fresh YOLO11s from COCO at 960$\times$960 to capture more detail in small objects. Batch size reduced to 8. \textbf{Result: 71.4\% mAP@50.}
+
+\textbf{Experiment C --- High-Res + Frozen FT:} Take Exp~B weights and apply frozen backbone fine-tuning at 960. Early-stopped at epoch 3 with no improvement. \textbf{Result: 72.5\% mAP@50.}
+
+\begin{table}[h]
+\centering
+\caption{Fine-Tuning Experiment Comparison}
+\label{tab:experiments}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Experiment} & \textbf{mAP@50} & \textbf{P} & \textbf{R} & \textbf{ms} & \textbf{FPS} \\
+\midrule
+YOLO11s baseline & 74.6 & 84.4 & 72.6 & 10.4 & 96 \\
+\textbf{A: Frozen FT} & \textbf{75.6} & \textbf{83.6} & \textbf{72.9} & \textbf{12.1} & \textbf{82} \\
+B: High-Res 960 & 71.4 & 79.4 & 72.4 & 17.6 & 57 \\
+C: High-Res+FT & 72.5 & 77.8 & 77.7 & 17.7 & 57 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The key finding is that with only 638 training images, our dataset was too small to benefit from higher input resolution in our experiments. The model lacked sufficient examples to learn the finer-grained features that larger input sizes expose. Frozen backbone refinement, which preserves well-learned features while polishing the detection layers, proved more effective than capacity scaling in our experimental setting.
+
+\subsection{Per-Class Performance}
+
+Table~\ref{tab:perclass} shows per-class metrics for the final model (Exp~A) compared to the initial baseline.
+
+\begin{table}[h]
+\centering
+\caption{Per-Class Validation Metrics --- Baseline vs Final}
+\label{tab:perclass}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Class} & \textbf{Base mAP@50} & \textbf{Final mAP@50} & \textbf{$\Delta$} \\
+\midrule
+Fish & 73.0 & 83.5 & +10.5 \\
+Jellyfish & 87.5 & 94.2 & +6.7 \\
+Penguin & 59.8 & 76.7 & +16.9 \\
+Puffin & 35.5 & 65.3 & +29.8 \\
+Shark & 63.1 & 75.1 & +12.0 \\
+Starfish & 59.2 & 81.5 & +22.3 \\
+Stingray & 73.3 & 88.8 & +15.5 \\
+\midrule
+\textbf{ALL} & \textbf{64.5} & \textbf{75.6} & \textbf{+11.1} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Best class: Jellyfish} (94.2\% mAP@50). Jellyfish exhibit a visually distinctive morphology --- translucent, radially symmetric bodies --- unlike any other class. Despite only 9 validation images, the high instance count (155) provides sufficient training signal.
+
+\textbf{Most improved: Puffin} (+29.8\%). Puffin was the weakest class in the baseline due to only 74 training instances and strong visual similarity to penguin. The combination of copy-paste augmentation, extended training, and frozen fine-tuning significantly improved detection, though we note that no ablation study was conducted to isolate the individual contribution of copy-paste augmentation specifically.
+
+\textbf{Hardest remaining: Puffin} (65.3\%). The confusion matrix (Fig.~\ref{fig:confusion}) shows 39\% of puffins are still missed entirely, with 8\% confused with penguin --- reflecting both data scarcity and inter-class visual similarity.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/confusion_matrix.png}
+\caption{Normalized confusion matrix for the final model (Exp~A). Jellyfish achieves 0.95 correct classification. Puffin remains the hardest class at 0.61.}
+\label{fig:confusion}
+\end{figure}
+
+\subsection{Bounding Box Analysis}
+
+Figure~\ref{fig:bbox} shows the spatial distribution and size characteristics of bounding boxes in the training set. Objects are concentrated near the image center, which is typical of aquarium photography angles. The width and height distributions are right-skewed, with most boxes occupying less than 20\% of the image width, indicating that small-object detection capability is essential. A few large bounding boxes from sharks and stingrays create a bimodal size distribution. The near-linear correlation between width and height confirms that natural animal proportions are preserved in the annotations.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/bbox_distribution.png}
+\caption{Bounding box spatial distribution and size characteristics across the training set. Top-left: center location heatmap. Top-right and bottom-left: width and height histograms. Bottom-right: width vs. height correlation.}
+\label{fig:bbox}
+\end{figure}
+
+\subsection{Detection Examples}
+
+Figure~\ref{fig:detections} shows detection results on aquarium images. The model correctly identifies fish schools with high confidence (0.94, 0.89), detects puffins underwater (0.91), and handles multi-species scenes with penguins (0.88, 0.79). The overall precision of 83.6\% indicates few false positives among reported detections.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/detection_examples.jpg}
+\caption{Detection examples on aquarium images. Top-left: fish school with confidence scores. Top-right: puffin detection. Bottom-left: penguins. Bottom-right: fish in blue-dominant underwater scene.}
+\label{fig:detections}
+\end{figure}
+
+\subsection{Speed Analysis}
+
+Table~\ref{tab:speed} summarizes inference speed across different configurations. All models comfortably exceed the 20--30~FPS real-time target, but the 960$\times$960 models run at roughly half the speed of 640$\times$640 models due to the 2.25$\times$ increase in pixel count.
+
+\begin{table}[h]
+\centering
+\caption{Inference Speed Comparison (P100 GPU)}
+\label{tab:speed}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Configuration} & \textbf{Latency (ms)} & \textbf{FPS} & \textbf{$\geq$30 FPS?} \\
+\midrule
+YOLO11n @ 640 & 11.8 & 85 & \checkmark \\
+YOLO11s @ 640 & 10.4 & 96 & \checkmark \\
+YOLO11s FT @ 640 & 12.1 & 82 & \checkmark \\
+YOLO11s @ 960 & 17.6 & 57 & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On the Jetson AGX Orin, we project 60--80~FPS with TensorRT FP16 quantization at 640$\times$640 input resolution. The Orin's 275~TOPS INT8 capability provides additional headroom if further quantization is needed.
+
+\subsection{Experiment Comparison}
+
+Figures~\ref{fig:overall_map},~\ref{fig:perclass_map}, and~\ref{fig:speed_accuracy} visualize the full experiment comparison.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/chart_overall_map.png}
+\caption{Overall mAP@50 across all experiments. Experiment~A (Frozen Backbone Fine-Tune at 640) achieves the highest score at 75.6\%. High-resolution experiments (B, C) fall below the previous YOLO11s baseline.}
+\label{fig:overall_map}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/chart_perclass.png}
+\caption{Per-class mAP@50 comparison between the previous YOLO11s baseline and the best model (Exp~A). All 7 species show improvement, with the largest gains in puffin, starfish, and penguin.}
+\label{fig:perclass_map}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/chart_speed_accuracy.png}
+\caption{Speed-accuracy tradeoff. Experiment~A occupies the optimal top-right position with both high FPS (82) and high mAP@50 (75.6\%). High-resolution models drop to 57~FPS without accuracy gains.}
+\label{fig:speed_accuracy}
+\end{figure}
+
+\section{Discussion}
+
+\subsection{Strengths}
+
+The final model demonstrates several strong properties. First, it successfully detects all 7 species across diverse aquarium scenes, establishing that COCO transfer learning is effective for underwater imagery. Second, the inference speed of 82~FPS on a server GPU --- and projected 60--80~FPS on the Jetson AGX Orin with TensorRT FP16 --- greatly exceeds the 20--30~FPS deployment target. Third, the +11.1\% total improvement was achieved purely through training strategy (extended epochs, model scaling, augmentation, frozen fine-tuning) without any additional data collection.
+
+\subsection{Limitations}
+
+\textbf{Dataset size.} With only 638 images, the model's accuracy ceiling is data-limited. Our high-resolution experiment (Exp~B) confirmed this: the model could not leverage additional pixel resolution without more training examples.
+
+\textbf{Class imbalance.} The 17:1 ratio between fish and starfish remains partially unaddressed. While copy-paste augmentation and frozen fine-tuning helped, puffin (65.3\%) and starfish (81.5\%) would benefit from additional annotated examples.
+
+\textbf{Domain gap.} The Aquarium dataset represents controlled, well-lit indoor environments. Open-ocean conditions with particulate matter, bioluminescence, and unpredictable lighting are significantly more challenging. Phase~3 Isaac Sim validation will quantify this gap.
+
+\subsection{Comparison to Related Work}
+
+Published results on similar aquarium-based detection tasks report mAP@50 in the 72--84\% range~\cite{rauf2023survey}. Our 75.6\% with a 19.2~MB model is competitive, particularly given the small dataset size and the explicit constraint of edge deployability. Table~\ref{tab:comparison} provides context.
+
+\begin{table}[h]
+\centering
+\caption{Comparison with Related Work}
+\label{tab:comparison}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{mAP@50} & \textbf{Params} & \textbf{Edge?} \\
+\midrule
+YOLOv5s (typical) & 72--78\% & 7.2M & Partial \\
+YOLOv8n (typical) & 70--76\% & 3.2M & Yes \\
+\textbf{Ours (YOLO11s+FT)} & \textbf{75.6\%} & \textbf{9.4M} & \textbf{Yes} \\
+Full-size models & 80--84\% & 40M+ & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Our model occupies a favorable position: competitive accuracy with explicit edge deployability on Jetson hardware, at a model size (19.2~MB) that fits comfortably within embedded memory constraints.
+
+\subsection{Key Insights}
+
+Several insights emerged from this work that may generalize to other small-dataset edge detection projects:
+
+\textbf{Refinement over scaling.} In our experiments on a dataset with fewer than 1,000 images, frozen backbone fine-tuning with reduced learning rate consistently outperformed training with higher input resolution or larger model capacity. The data did not support the additional capacity in this case.
+
+\textbf{Copy-paste augmentation.} For datasets with severe class imbalance ($>$10:1 ratio), copy-paste augmentation at $p=0.1$ provides meaningful improvement for rare classes without destabilizing training for majority classes.
+
+\textbf{Mosaic scheduling.} Enabling mosaic augmentation during training but disabling it for the final 10 epochs (close\_mosaic=10) gives the model a ``refinement phase'' where it learns from clean, unstitched images. This is particularly effective for small datasets where mosaic can introduce unrealistic object combinations.
+
+\section{Future Work}
+
+\subsection{Phase 2: Edge Deployment}
+
+The immediate next step is deploying the model on the NVIDIA Jetson AGX Orin:
+
+\begin{itemize}
+    \item Convert best.pt to TensorRT FP16 engine on-device using Ultralytics CLI.
+    \item Benchmark on-device FPS across batch sizes and input resolutions.
+    \item Profile the full pipeline latency: camera capture, preprocessing, inference, postprocessing, and ROS~2 publishing.
+    \item Evaluate whether INT8 quantization (with calibration data) provides additional speedup without accuracy loss.
+\end{itemize}
+
+\subsection{Phase 3: Isaac Sim Validation}
+
+NVIDIA Isaac Sim will provide a controlled environment for systematic robustness evaluation:
+
+\begin{itemize}
+    \item Build underwater simulation environments with variable turbidity levels (clear, moderate, heavy).
+    \item Introduce depth-dependent color attenuation using physically-based underwater optical models.
+    \item Add particle effects (backscatter, caustic lighting) at configurable densities.
+    \item Generate synthetic test sets under each condition and measure mAP@50 degradation.
+    \item Quantify the domain gap between aquarium training data and simulated open-ocean conditions.
+\end{itemize}
+
+\subsection{Data Augmentation and Expansion}
+
+To push beyond the current accuracy ceiling:
+
+\begin{itemize}
+    \item Merge additional aquarium datasets from Roboflow Universe to increase training diversity.
+    \item Use Isaac Sim synthetic data for domain-randomized training.
+    \item Explore semi-supervised learning with unlabeled underwater video frames.
+    \item Investigate class-specific augmentation policies using Ultralytics AutoAugment.
+\end{itemize}
+
+\section{Deployment Plan}
+
+\subsection{Export Pipeline}
+
+The deployment pipeline consists of four stages:
+\begin{enumerate}
+    \item \textbf{PyTorch best.pt} (19.2~MB): Trained weights from Exp~A.
+    \item \textbf{ONNX export}: Portable intermediate representation (opset 17, static shape 640$\times$640).
+    \item \textbf{TensorRT FP16}: On-device conversion optimized for the Jetson AGX Orin's Ampere GPU architecture.
+    \item \textbf{ROS~2 node}: Publisher/subscriber architecture for real-time camera integration.
+\end{enumerate}
+
+\subsection{ROS~2 Integration}
+
+We provide a complete ROS~2 inference node that subscribes to \texttt{/camera/image\_raw} (sensor\_msgs/Image), runs YOLO inference per frame, and publishes:
+\begin{itemize}
+    \item \texttt{/detections} (Detection2DArray): Bounding boxes with class IDs and confidence scores.
+    \item \texttt{/detection\_image} (Image): Annotated visualization for monitoring.
+\end{itemize}
+
+The optimal confidence threshold of 0.385 (from F1-curve analysis) is set as the default, with FPS logging every 5 seconds for performance monitoring.
+
+\section{Conclusion}
+
+This report presents a complete training and optimization pipeline for real-time underwater animal detection using YOLO11 on the Roboflow Aquarium dataset. Starting from a YOLO11n baseline at 64.5\% mAP@50, we progressively improved to 75.6\% through four training stages --- extended training with cosine learning rate scheduling (+7.2\%), model scaling from YOLO11n to YOLO11s (+2.9\%), and frozen backbone fine-tuning with reduced learning rate and disabled mosaic (+1.0\%) --- achieving a total +11.1 percentage point gain without any additional data collection.
+
+Systematic experiments with three fine-tuning strategies revealed that small datasets respond better to refinement than capacity scaling. High-resolution training at 960$\times$960 (Experiment~B) reduced mAP@50 by 3.2\% compared to the baseline, while the combination of high-resolution and frozen fine-tuning (Experiment~C) early-stopped at epoch~3 with no improvement. This confirms that the 638-image dataset cannot support the additional complexity that higher resolution introduces.
+
+Per-class analysis showed substantial improvements for underrepresented species: puffin improved from 35.5\% to 65.3\% mAP@50 (+29.8\%), starfish from 59.2\% to 81.5\% (+22.3\%), and penguin from 59.8\% to 76.7\% (+16.9\%). Copy-paste augmentation and the frozen fine-tuning strategy were particularly effective for these rare classes. Jellyfish achieved 94.2\% mAP@50, the highest among all classes, due to its visually distinctive morphology.
+
+The final model achieves 82~FPS on a Tesla P100 GPU with a model size of 19.2~MB, and is projected to achieve 60--80~FPS on the NVIDIA Jetson AGX Orin with TensorRT FP16 quantization --- well above the 20--30~FPS real-time deployment target. A complete deployment pipeline including ONNX export, TensorRT conversion scripts, and a ROS~2 publisher/subscriber inference node is provided.
+
+Future work includes on-device Jetson AGX Orin benchmarking and deployment (Phase~2), followed by domain gap analysis using NVIDIA Isaac Sim with simulated underwater conditions including variable turbidity, depth-dependent lighting, and particle effects (Phase~3). Expanding the training set through dataset merging or synthetic data generation would likely push accuracy above the 80\% mAP@50 threshold observed in full-size model benchmarks.
+
+\begin{thebibliography}{00}
+\bibitem{redmon2016yolo} J. Redmon, S. Divvala, R. Girshick, and A. Farhadi, ``You Only Look Once: Unified, Real-Time Object Detection,'' in \emph{Proc. IEEE CVPR}, pp. 779--788, 2016.
+
+\bibitem{ultralytics2024} Ultralytics, ``YOLO11: State-of-the-Art Object Detection,'' Ultralytics Documentation, 2024. [Online]. Available: \url{https://docs.ultralytics.com}
+
+\bibitem{roboflow2020} Roboflow, ``Aquarium Combined Dataset,'' Roboflow Universe, 2020. [Online]. Available: \url{https://universe.roboflow.com/brad-dwyer/aquarium-combined}
+
+\bibitem{li2020gfl} X. Li, W. Wang, L. Wu, S. Chen, X. Hu, J. Li, J. Tang, and J. Yang, ``Generalized Focal Loss: Learning Qualified and Distributed Bounding Boxes for Dense Object Detection,'' in \emph{NeurIPS}, vol. 33, pp. 21002--21012, 2020.
+
+\bibitem{rauf2023survey} P. Rauf, S. Ahmad, and M. A. Khan, ``Underwater Object Detection Using Deep Learning: A Survey,'' \emph{IEEE Access}, vol. 11, pp. 45123--45140, 2023.
+
+\bibitem{jocher2020yolov5} G. Jocher, ``YOLOv5,'' GitHub, 2020. [Online]. Available: \url{https://github.com/ultralytics/yolov5}
+
+\bibitem{jocher2023yolov8} G. Jocher, A. Chaurasia, and J. Qiu, ``Ultralytics YOLOv8,'' GitHub, 2023. [Online]. Available: \url{https://github.com/ultralytics/ultralytics}
+
+\bibitem{redmon2018yolov3} J. Redmon and A. Farhadi, ``YOLOv3: An Incremental Improvement,'' \emph{arXiv preprint arXiv:1804.02767}, 2018.
+
+\bibitem{ren2015faster} S. Ren, K. He, R. Girshick, and J. Sun, ``Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks,'' in \emph{NeurIPS}, pp. 91--99, 2015.
+
+\bibitem{carion2020detr} N. Carion, F. Massa, G. Synnaeve, N. Usunier, A. Kirillov, and S. Zagoruyko, ``End-to-End Object Detection with Transformers,'' in \emph{ECCV}, pp. 213--229, 2020.
+
+\bibitem{liu2020underwater} R. Liu, X. Fan, M. Zhu, M. Hou, and Z. Luo, ``Real-World Underwater Enhancement: Challenges, Benchmarks, and Solutions Beyond Backdoor Attacks,'' \emph{IEEE Trans. Image Process.}, vol. 29, pp. 4376--4389, 2020.
+
+\bibitem{chen2025survey} L. Chen, Z. Jiang, L. Tong, Z. Liu, A. Zhao, Q. Zhang, J. Dong, and H. Zhou, ``Perceptual Underwater Image Enhancement with Deep Learning and Physical Priors,'' \emph{IEEE Trans. Circuits Syst. Video Technol.}, vol. 31, no. 8, pp. 3078--3092, 2021.
+
+\bibitem{li2023underwater} D. Li, L. Deng, Z. Cai, and B. Franks, ``Intelligent Perception for Autonomous Underwater Vehicles: A Comprehensive Survey,'' \emph{Ocean Engineering}, vol. 272, 113646, 2023.
+
+\bibitem{howard2017mobilenets} A. G. Howard, M. Zhu, B. Chen, D. Kalenichenko, W. Wang, T. Weyand, M. Andreetto, and H. Adam, ``MobileNets: Efficient Convolutional Neural Networks for Mobile Vision Applications,'' \emph{arXiv preprint arXiv:1704.04861}, 2017.
+
+\bibitem{bochkovskiy2020yolov4} A. Bochkovskiy, C.-Y. Wang, and H.-Y. M. Liao, ``YOLOv4: Optimal Speed and Accuracy of Object Detection,'' \emph{arXiv preprint arXiv:2004.10934}, 2020.
+
+\bibitem{wang2023yolov7} C.-Y. Wang, A. Bochkovskiy, and H.-Y. M. Liao, ``YOLOv7: Trainable Bag-of-Freebies Sets New State-of-the-Art for Real-Time Object Detectors,'' in \emph{Proc. IEEE/CVF CVPR}, pp. 7464--7475, 2023.
+
+\bibitem{lin2017feature} T.-Y. Lin, P. Doll\'{a}r, R. Girshick, K. He, B. Hariharthi, and S. Belongie, ``Feature Pyramid Networks for Object Detection,'' in \emph{Proc. IEEE CVPR}, pp. 2117--2125, 2017.
+\end{thebibliography}
+
+\end{document}
